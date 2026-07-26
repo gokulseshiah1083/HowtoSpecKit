@@ -1,0 +1,119 @@
+[project]
+name = "billing-event-agent"
+version = "0.1.0"
+description = "Billing Event Agent — governed billing configuration for Kill Bill"
+requires-python = ">=3.11,<3.13"
+
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy>=2.0.36",
+    "alembic>=1.14",
+    "psycopg[binary]>=3.2",
+    "pgvector>=0.3.6",
+    "lxml>=5.3",
+    "jinja2>=3.1",
+    "httpx>=0.28",
+    "python-json-logger>=2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "schemathesis>=3.38",
+    "import-linter>=2.1",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-lxml>=2024.12.13",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ruff
+# ─────────────────────────────────────────────────────────────────────────────
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# mypy
+# ─────────────────────────────────────────────────────────────────────────────
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+disallow_untyped_defs = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["pgvector.*", "schemathesis.*"]
+ignore_missing_imports = true
+
+# ─────────────────────────────────────────────────────────────────────────────
+# pytest
+# ─────────────────────────────────────────────────────────────────────────────
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "negative: constitutional negative-control test — proves the system REFUSES something",
+    "requires_db: needs a live PostgreSQL",
+    "requires_killbill: needs a live Kill Bill runtime",
+]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# import-linter — research.md R-02
+#
+# These contracts ARE the enforcement of constitutional Principles III and IV.
+# A failure here is a constitutional violation, not a style problem.
+# ─────────────────────────────────────────────────────────────────────────────
+[tool.importlinter]
+root_packages = ["src"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "P-IV: deterministic layers must not import an LLM client"
+type = "forbidden"
+source_modules = [
+    "src.services.artifact",
+    "src.services.billing_adapter",
+    "src.services.insight.allowlist",
+]
+forbidden_modules = [
+    "anthropic",
+    "openai",
+    "src.services.recommender.inference",
+]
+
+[[tool.importlinter.contracts]]
+name = "P-III: expected amount must never reach the billing engine"
+type = "forbidden"
+source_modules = ["src.services.artifact.expected_amount"]
+forbidden_modules = ["src.services.billing_adapter"]
+
+[[tool.importlinter.contracts]]
+name = "P-III/R-01: only the adapter may speak to the billing runtime"
+type = "forbidden"
+source_modules = [
+    "src.services.artifact",
+    "src.services.recommender",
+    "src.services.insight",
+]
+forbidden_modules = ["httpx"]

@@ -1,0 +1,841 @@
+openapi: 3.1.0
+info:
+  title: Billing Event Agent API
+  version: 0.1.0
+  description: >
+    Contract-first API for the Billing Event Agent. Backend and frontend types are BOTH generated
+    from this document — hand-written DTOs are rejected in review (constitution, Quality Gates).
+
+    Governance notes embedded in this contract:
+      * No endpoint approves or publishes implicitly. Approval and publish are separate calls.
+      * Publish refuses unless an ApprovalEvent exists whose artifactVersion matches the target.
+      * Insight queries execute on a read-only credential and always write a QueryAudit first.
+
+servers:
+  - url: http://localhost:8000/api/v1
+    description: Local Docker Compose
+
+tags:
+  - name: sessions
+    description: Pipeline stages 1-4 — request, discover, recommend, generate
+  - name: artifacts
+    description: Pipeline stages 5-6 — validate, review, publish, prove
+  - name: insights
+    description: Governed read-only billing intelligence
+
+paths:
+
+  # ───────────────────────────── SESSIONS (US1, US2) ─────────────────────────────
+
+  /sessions:
+    post:
+      tags: [sessions]
+      operationId: createSession
+      summary: Open a billing-event session from a natural-language request
+      description: Satisfies FR-001.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestText]
+              properties:
+                requestText:
+                  type: string
+                  minLength: 10
+                  example: >
+                    Create a usage-based plan for customer 901236 in REGION_C for DataCloud API
+                    calls, billed monthly in arrears at 0.015 USD per api_call, effective from
+                    2026-07-13. For billing proof validation, use 80,000 api_call.
+      responses:
+        '201':
+          description: Session opened
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /sessions/{sessionId}:
+    get:
+      tags: [sessions]
+      operationId: getSession
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200':
+          description: Session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /sessions/{sessionId}/analyze:
+    post:
+      tags: [sessions]
+      operationId: analyzeRequest
+      summary: Infer the structured requirement from the request text
+      description: >
+        Satisfies FR-002 through FR-005. Every returned field carries a provenance of REQUEST.
+        Fields that cannot be resolved are returned with state UNRESOLVED and a null value — the
+        service never substitutes a value from evidence (FR-004, constitution Principle II).
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200':
+          description: Inferred requirement
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InferredRequirement' }
+        '424':
+          description: Inference model unavailable — session fails at analyze, no partial extraction proceeds
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /sessions/{sessionId}/evidence:
+    get:
+      tags: [sessions]
+      operationId: getEvidence
+      summary: Retrieve the four evidence surfaces
+      description: >
+        Satisfies FR-006 through FR-010. Every HISTORICAL_COMPARISON item returns
+        comparisonOnly=true and cannot be returned otherwise.
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200':
+          description: Evidence bundle
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EvidenceBundle' }
+
+  /sessions/{sessionId}/recommendations:
+    get:
+      tags: [sessions]
+      operationId: getRecommendations
+      summary: Ranked templates with decomposed fit scores
+      description: >
+        Satisfies FR-011 through FR-016. Scores are computed deterministically; the decomposition
+        returned here is the arithmetic actually used, not a narrative reconstruction.
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200':
+          description: Recommendations, rank ascending
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recommendations, allBelowThreshold]
+                properties:
+                  recommendations:
+                    type: array
+                    items: { $ref: '#/components/schemas/TemplateRecommendation' }
+                  allBelowThreshold:
+                    type: boolean
+                    description: True when no candidate clears the configured fit floor (FR-016)
+
+  /sessions/{sessionId}/select-template:
+    post:
+      tags: [sessions]
+      operationId: selectTemplate
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [templateId]
+              properties:
+                templateId: { type: string }
+      responses:
+        '200':
+          description: Draft configuration created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DraftConfiguration' }
+
+  /sessions/{sessionId}/configuration:
+    patch:
+      tags: [sessions]
+      operationId: applyOverrides
+      summary: Apply reviewer overrides
+      description: >
+        Satisfies FR-017, FR-018. Each changed field flips to provenance OVERRIDE and is attributed
+        to the caller. Requires If-Match for optimistic concurrency (FR-057).
+      parameters:
+        - { $ref: '#/components/parameters/SessionId' }
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string }
+          description: Session version. A stale value returns 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OverrideRequest' }
+      responses:
+        '200':
+          description: Updated draft with changed-field list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DraftConfiguration' }
+        '409':
+          description: Concurrent modification detected — not merged, surfaced (FR-057)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /sessions/{sessionId}/configuration/reset:
+    post:
+      tags: [sessions]
+      operationId: resetToRequested
+      summary: Discard all overrides
+      description: Satisfies FR-019. Removes override rows; no override attribution survives.
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200':
+          description: Draft reset to requested values
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DraftConfiguration' }
+
+  /sessions/{sessionId}/generate:
+    post:
+      tags: [sessions]
+      operationId: generateArtifacts
+      summary: Produce a review-ready artifact from the reviewed configuration
+      description: >
+        Satisfies FR-020 through FR-024. Creates a NEW artifact version; prior versions remain
+        retrievable and unchanged (FR-023). An artifact failing XSD validation is not returned as
+        reviewable (FR-021).
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '201':
+          description: Artifact generated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Artifact' }
+        '422':
+          description: Generated artifact failed schema validation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /sessions/{sessionId}/evidence-bundle:
+    get:
+      tags: [sessions]
+      operationId: exportEvidenceBundle
+      summary: Export the full audit record for the run
+      description: Satisfies FR-054. Assembled from persisted rows only — nothing recomputed.
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200':
+          description: Evidence bundle
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EvidenceBundleExport' }
+
+  # ───────────────────────────── ARTIFACTS (US3, US4) ─────────────────────────────
+
+  /artifacts/{artifactId}/reconciliation:
+    get:
+      tags: [artifacts]
+      operationId: getReconciliation
+      summary: Three-way request / artifact / payload comparison
+      description: Satisfies FR-025.
+      parameters: [{ $ref: '#/components/parameters/ArtifactId' }]
+      responses:
+        '200':
+          description: Reconciliation rows
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, allMatched]
+                properties:
+                  rows:
+                    type: array
+                    items: { $ref: '#/components/schemas/ReconciliationRow' }
+                  allMatched: { type: boolean }
+
+  /artifacts/{artifactId}/readiness:
+    get:
+      tags: [artifacts]
+      operationId: evaluateReadiness
+      summary: Evaluate publish-readiness gates
+      description: >
+        Satisfies FR-026, FR-027, FR-031. A gate that cannot be evaluated returns FAILED — there is
+        deliberately no UNKNOWN status (constitution Principle VII).
+      parameters: [{ $ref: '#/components/parameters/ArtifactId' }]
+      responses:
+        '200':
+          description: Gate results and package impact
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gates, ready, publishPackage]
+                properties:
+                  gates:
+                    type: array
+                    items: { $ref: '#/components/schemas/GateResult' }
+                  ready: { type: boolean }
+                  publishPackage: { $ref: '#/components/schemas/PublishPackage' }
+
+  /artifacts/{artifactId}/approve:
+    post:
+      tags: [artifacts]
+      operationId: recordApproval
+      summary: Record an explicit reviewer approval
+      description: >
+        Satisfies FR-034. Append-only. The approval binds to artifactVersion; regenerating the
+        artifact therefore invalidates it automatically (FR-030). There is no bulk or implicit
+        approval endpoint anywhere in this contract (FR-035, constitution Principle I).
+      parameters: [{ $ref: '#/components/parameters/ArtifactId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, artifactVersion]
+              properties:
+                decision:
+                  type: string
+                  enum: [APPROVED, REJECTED, REVOKED]
+                artifactVersion: { type: integer }
+                note: { type: string }
+      responses:
+        '201':
+          description: Approval event recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApprovalEvent' }
+
+  /artifacts/{artifactId}/publish:
+    post:
+      tags: [artifacts]
+      operationId: publishArtifact
+      summary: Publish the catalog to the billing runtime
+      description: >
+        Satisfies FR-028, FR-029, FR-033. Refuses when any gate is not PASSED, when no matching
+        APPROVED event exists, or when the publish would duplicate a live plan.
+      parameters: [{ $ref: '#/components/parameters/ArtifactId' }]
+      responses:
+        '200':
+          description: Published
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublishResult' }
+        '409':
+          description: Duplicate publish refused or classified as existing-target retention
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '412':
+          description: Refused — gate failure or missing/mismatched approval
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /artifacts/{artifactId}/proof:
+    post:
+      tags: [artifacts]
+      operationId: runProof
+      summary: Run the billing proof harness
+      description: >
+        Satisfies FR-036 through FR-040, FR-045. Creates a subscription, records usage, generates a
+        dry-run invoice, and compares the engine amount against an independently computed expected
+        amount. A mismatch is a legitimate 200 response, not an error — it is never retried until
+        agreement (constitution Principle III).
+      parameters: [{ $ref: '#/components/parameters/ArtifactId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [usageQuantity]
+              properties:
+                usageQuantity: { type: number, minimum: 0 }
+                refresh:
+                  type: boolean
+                  default: false
+                  description: When true, writes a new persisted result and supersedes the prior one
+      responses:
+        '200':
+          description: Proof result — MATCHED, MISMATCH or UNRUN
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProofResult' }
+
+  /artifacts/{artifactId}/tests/functional:
+    post:
+      tags: [artifacts]
+      operationId: runFunctionalTests
+      summary: Execute the functional scenario pack
+      description: Satisfies FR-041, FR-042.
+      parameters: [{ $ref: '#/components/parameters/ArtifactId' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                testIds:
+                  type: array
+                  items: { type: string }
+                  description: Optional — rerun specific tests only (FR-044)
+      responses:
+        '200':
+          description: Test results
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TestRunSummary' }
+
+  /artifacts/{artifactId}/tests/regression:
+    post:
+      tags: [artifacts]
+      operationId: runRegressionSuite
+      summary: Execute the static regression suite
+      description: Satisfies FR-043.
+      parameters: [{ $ref: '#/components/parameters/ArtifactId' }]
+      responses:
+        '200':
+          description: Test results grouped by case group
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TestRunSummary' }
+
+  /artifacts/{artifactId}/download:
+    get:
+      tags: [artifacts]
+      operationId: downloadArtifact
+      summary: Download the catalog artifact or configuration payload
+      description: Satisfies FR-046.
+      parameters:
+        - { $ref: '#/components/parameters/ArtifactId' }
+        - name: format
+          in: query
+          required: true
+          schema: { type: string, enum: [catalog-xml, config-json] }
+      responses:
+        '200':
+          description: File
+          content:
+            application/xml: { schema: { type: string } }
+            application/json: { schema: { type: object } }
+
+  # ───────────────────────────── INSIGHTS (US5) ─────────────────────────────
+
+  /insights/query:
+    post:
+      tags: [insights]
+      operationId: queryInsights
+      summary: Natural-language query over curated read-only billing views
+      description: >
+        Satisfies FR-048 through FR-053. Executes on the insight_ro credential, which holds no write,
+        DDL or administrative grants. A QueryAudit row is written BEFORE results are serialised
+        (constitution Principle V) — including for empty, rejected and failed outcomes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+                  example: Show subscriptions for customer 1234
+      responses:
+        '200':
+          description: Answer with result grid and audit reference
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InsightAnswer' }
+        '403':
+          description: Rejected — outside the allow-list, or would mutate data
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+components:
+
+  parameters:
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ArtifactId:
+      name: artifactId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+
+    Problem:
+      type: object
+      required: [title, status]
+      properties:
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        refusedBecause:
+          type: array
+          items: { type: string }
+          description: Named reasons for a refusal — never a generic message
+
+    Provenance:
+      type: string
+      enum: [REQUEST, OVERRIDE]
+      description: >
+        Exhaustively two-valued. There is deliberately no EVIDENCE provenance — historical data
+        cannot populate a proposed configuration (constitution Principle II).
+
+    Session:
+      type: object
+      required: [id, requestText, stage, version, promptVersion, createdBy, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        requestText: { type: string }
+        stage:
+          type: string
+          enum: [REQUEST, DISCOVER, RECOMMEND, GENERATE, VALIDATE, REVIEW, PUBLISHED, FAILED]
+        version: { type: integer }
+        promptVersion: { type: string }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    RequirementField:
+      type: object
+      required: [name, provenance, state]
+      properties:
+        name:
+          type: string
+          enum: [customer, region, product, requestType, billingMode, billingPeriod,
+                 usageUnit, chargeModel, currency, unitRate, effectiveDate, proofQuantity]
+        value: { type: string, nullable: true }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+        state: { type: string, enum: [RESOLVED, UNRESOLVED] }
+        confidence: { type: number, nullable: true }
+        attributedTo: { type: string, nullable: true }
+        attributedAt: { type: string, format: date-time, nullable: true }
+
+    InferredRequirement:
+      type: object
+      required: [id, sessionId, fields]
+      properties:
+        id: { type: string, format: uuid }
+        sessionId: { type: string, format: uuid }
+        confidenceOverall: { type: number }
+        fields:
+          type: array
+          items: { $ref: '#/components/schemas/RequirementField' }
+
+    EvidenceItem:
+      type: object
+      required: [id, surface, sourceRef, payload, comparisonOnly, isSynthetic]
+      properties:
+        id: { type: string, format: uuid }
+        surface:
+          type: string
+          enum: [RUNTIME_CONTEXT, HISTORICAL_COMPARISON, CATALOG_SCHEMA, IMPLEMENTATION_CONTEXT]
+        sourceRef: { type: string }
+        payload: { type: object }
+        similarity: { type: number, nullable: true }
+        configurationFit: { type: number, nullable: true }
+        comparisonOnly: { type: boolean }
+        isSynthetic: { type: boolean }
+
+    EvidenceBundle:
+      type: object
+      required: [surfaces, customerPresent, targetPlanPresent]
+      properties:
+        surfaces:
+          type: array
+          items: { $ref: '#/components/schemas/EvidenceItem' }
+        customerPresent:
+          type: boolean
+          description: Explicit presence signal — absence is never an empty list (FR-010)
+        targetPlanPresent: { type: boolean }
+
+    ScoreBreakdown:
+      type: object
+      required: [baseSourceScore, productMatchBoost, chargeModelMatchBoost,
+                 requiredFieldsCompleteBoost, noConflictsBoost, finalFitCapped]
+      properties:
+        baseSourceScore: { type: number }
+        productMatchBoost: { type: number }
+        chargeModelMatchBoost: { type: number }
+        requiredFieldsCompleteBoost: { type: number }
+        noConflictsBoost: { type: number }
+        finalFitCapped: { type: number }
+
+    ReviewRequiredDelta:
+      type: object
+      required: [field, requestedValue, evidenceValue]
+      properties:
+        field: { type: string }
+        requestedValue: { type: string }
+        evidenceValue: { type: string }
+
+    TemplateRecommendation:
+      type: object
+      required: [id, templateId, rank, scoreBreakdown, matchedFields, reviewRequiredDeltas]
+      properties:
+        id: { type: string, format: uuid }
+        templateId: { type: string }
+        rank: { type: integer }
+        scoreBreakdown: { $ref: '#/components/schemas/ScoreBreakdown' }
+        matchedFields:
+          type: array
+          items: { type: string }
+        reviewRequiredDeltas:
+          type: array
+          items: { $ref: '#/components/schemas/ReviewRequiredDelta' }
+        supportingEvidenceCount: { type: integer }
+
+    OverrideRequest:
+      type: object
+      properties:
+        unitRate: { type: number }
+        currency: { type: string }
+        effectiveDate: { type: string, format: date }
+        billingPeriod: { type: string }
+        chargeModel: { type: string }
+        billingMode: { type: string }
+        usageUnit: { type: string }
+        reusableForRegion: { type: boolean }
+        reviewNote: { type: string }
+
+    Override:
+      type: object
+      required: [fieldName, previousValue, newValue, author, createdAt]
+      properties:
+        fieldName: { type: string }
+        previousValue: { type: string }
+        newValue: { type: string }
+        author: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    DraftConfiguration:
+      type: object
+      required: [id, sessionId, templateId, resolvedFields, overrides]
+      properties:
+        id: { type: string, format: uuid }
+        sessionId: { type: string, format: uuid }
+        templateId: { type: string }
+        resolvedFields:
+          type: array
+          items: { $ref: '#/components/schemas/RequirementField' }
+        overrides:
+          type: array
+          items: { $ref: '#/components/schemas/Override' }
+        reviewNote: { type: string, nullable: true }
+
+    Artifact:
+      type: object
+      required: [id, sessionId, version, catalogXml, configJson, targetPlan, xsdValid, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        sessionId: { type: string, format: uuid }
+        version: { type: integer }
+        catalogXml: { type: string }
+        configJson: { type: object }
+        targetPlan: { type: string }
+        targetUsage: { type: string }
+        validationPlan: { type: object }
+        xsdValid: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    ReconciliationRow:
+      type: object
+      required: [category, field, status]
+      properties:
+        category:
+          type: string
+          enum: [COMMERCIAL_IDENTITY, CATALOG_IDENTITY, PRICING, PROOF_SCENARIO]
+        field: { type: string }
+        sourceRequestValue: { type: string, nullable: true }
+        generatedArtifactValue: { type: string, nullable: true }
+        billingPayloadValue: { type: string, nullable: true }
+        status: { type: string, enum: [MATCH, MISMATCH, NOT_APPLICABLE] }
+
+    GateResult:
+      type: object
+      required: [gateId, status, detail, evaluatedAt]
+      properties:
+        gateId:
+          type: string
+          enum: [XML_SCHEMA_VALIDITY, NO_DESTRUCTIVE_DELETION, CREDENTIAL_CONFIGURATION,
+                 NO_SCOPE_LEAKAGE, CUSTOMER_ACCOUNT_MAPPING, PUBLISH_PACKAGE_PREPARED,
+                 DUPLICATE_PUBLISH_CHECK, REVIEWER_APPROVAL]
+        status:
+          type: string
+          enum: [PASSED, FAILED, NOT_APPLICABLE]
+          description: No UNKNOWN value exists — an unevaluable gate is FAILED (FR-027)
+        detail: { type: string }
+        evaluatedAt: { type: string, format: date-time }
+
+    PublishPackage:
+      type: object
+      required: [addedCount, updatedCount, deletedCount, retainedCount, currentCatalogState]
+      properties:
+        addedCount: { type: integer }
+        updatedCount: { type: integer }
+        deletedCount:
+          type: integer
+          enum: [0]
+          description: Constrained to zero at the database level (FR-032)
+        retainedCount: { type: integer }
+        currentCatalogState: { type: string }
+
+    ApprovalEvent:
+      type: object
+      required: [id, artifactId, artifactVersion, approver, decision, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        artifactId: { type: string, format: uuid }
+        artifactVersion: { type: integer }
+        approver: { type: string }
+        decision: { type: string, enum: [APPROVED, REJECTED, REVOKED] }
+        note: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+    PublishResult:
+      type: object
+      required: [published, publishPackage, catalogState]
+      properties:
+        published: { type: boolean }
+        publishPackage: { $ref: '#/components/schemas/PublishPackage' }
+        catalogState: { type: string }
+        targetPlanVisible: { type: boolean }
+
+    ProofResult:
+      type: object
+      required: [status, usageQuantity, expectedAmount, currency, computedAt]
+      properties:
+        status: { type: string, enum: [MATCHED, MISMATCH, UNRUN] }
+        usageQuantity: { type: number }
+        usageUnit: { type: string }
+        billingPeriod: { type: string }
+        expectedAmount: { type: number }
+        engineAmount: { type: number, nullable: true }
+        currency: { type: string }
+        explanation:
+          type: string
+          nullable: true
+          description: Required when status is MISMATCH (FR-039)
+        subscriptionId: { type: string, nullable: true }
+        invoiceId: { type: string, nullable: true }
+        invoiceNumber: { type: integer, nullable: true }
+        invoiceDate: { type: string, format: date, nullable: true }
+        computedAt: { type: string, format: date-time }
+
+    TestResult:
+      type: object
+      required: [testId, suite, stage, purpose, status, requiresExplicitProofRun, origin]
+      properties:
+        testId: { type: string }
+        suite:
+          type: string
+          enum: [FUNCTIONAL_REVIEWER, FUNCTIONAL_EXTENDED, STATIC_REGRESSION]
+        stage: { type: string }
+        caseGroup: { type: string, nullable: true }
+        purpose: { type: string }
+        sourceValue: { type: string, nullable: true }
+        targetValue: { type: string, nullable: true }
+        status: { type: string, enum: [PASSED, FAILED, BLOCKED, NOT_RUN] }
+        requiresExplicitProofRun: { type: boolean }
+        origin: { type: string, enum: [CURRENT_RUN, REPLAYED] }
+        explanation: { type: string, nullable: true }
+
+    TestRunSummary:
+      type: object
+      required: [results, passed, failed, blocked]
+      properties:
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/TestResult' }
+        passed: { type: integer }
+        failed: { type: integer }
+        blocked: { type: integer }
+        requiresExplicitProofRun: { type: integer }
+
+    QueryAudit:
+      type: object
+      required: [id, actor, naturalQuestion, resolvedQuery, datasets, rowCount, outcome, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        actor: { type: string }
+        naturalQuestion: { type: string }
+        resolvedQuery: { type: string }
+        datasets:
+          type: array
+          items: { type: string }
+        rowCount: { type: integer }
+        outcome:
+          type: string
+          enum: [ANSWERED, EMPTY, REJECTED_ALLOWLIST, REJECTED_MUTATION, FAILED]
+        createdAt: { type: string, format: date-time }
+
+    InsightAnswer:
+      type: object
+      required: [answerSummary, columns, rows, queryAudit]
+      properties:
+        answerSummary: { type: string }
+        columns:
+          type: array
+          items: { type: string }
+        rows:
+          type: array
+          items:
+            type: array
+            items: { type: string, nullable: true }
+        queryAudit: { $ref: '#/components/schemas/QueryAudit' }
+
+    EvidenceBundleExport:
+      type: object
+      description: Satisfies FR-054 — the complete retrievable record of one session
+      required: [session, requirement, evidence, recommendations, overrides,
+                 artifacts, gates, proof, tests, approvals]
+      properties:
+        session: { $ref: '#/components/schemas/Session' }
+        requirement: { $ref: '#/components/schemas/InferredRequirement' }
+        evidence:
+          type: array
+          items: { $ref: '#/components/schemas/EvidenceItem' }
+        recommendations:
+          type: array
+          items: { $ref: '#/components/schemas/TemplateRecommendation' }
+        overrides:
+          type: array
+          items: { $ref: '#/components/schemas/Override' }
+        artifacts:
+          type: array
+          items: { $ref: '#/components/schemas/Artifact' }
+        gates:
+          type: array
+          items: { $ref: '#/components/schemas/GateResult' }
+        proof: { $ref: '#/components/schemas/ProofResult' }
+        tests:
+          type: array
+          items: { $ref: '#/components/schemas/TestResult' }
+        approvals:
+          type: array
+          items: { $ref: '#/components/schemas/ApprovalEvent' }

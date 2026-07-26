@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "00*-**"]
+  pull_request:
+
+jobs:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # The constitutional gate. Runs first and alone, because a failure here is a
+  # governance finding rather than a build failure — and it should be visible as
+  # its own red check, not buried inside a general test job.
+  # ───────────────────────────────────────────────────────────────────────────
+  constitution:
+    name: Constitutional guarantees
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: bea_owner
+          POSTGRES_PASSWORD: bea_local_dev
+          POSTGRES_DB: billing_agent
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U bea_owner -d billing_agent"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - run: uv python install 3.11
+
+      - name: Install
+        working-directory: backend
+        run: uv sync --group dev
+
+      - name: Roles, migrations, grants
+        working-directory: backend
+        env:
+          PGPASSWORD: bea_local_dev
+          ALEMBIC_DATABASE_URL: postgresql+psycopg://bea_owner:bea_local_dev@localhost:5432/billing_agent
+        run: |
+          psql -h localhost -U bea_owner -d billing_agent -f ../infra/sql/01_roles.sql
+          uv run alembic upgrade head
+          # 02_grants.sql ends with assertions that RAISE if a constitutional guarantee is missing.
+          psql -h localhost -U bea_owner -d billing_agent -v ON_ERROR_STOP=1 -f ../infra/sql/02_grants.sql
+          psql -h localhost -U bea_owner -d billing_agent -f ../infra/sql/03_indices.sql
+
+      - name: Import contracts (Principles III and IV)
+        working-directory: backend
+        run: uv run lint-imports
+
+      - name: Negative controls
+        working-directory: backend
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://bea_owner:bea_local_dev@localhost:5432/billing_agent
+          TEST_APP_DATABASE_URL: postgresql+psycopg://app_rw:app_rw_local_dev@localhost:5432/billing_agent
+          TEST_INSIGHT_DATABASE_URL: postgresql+psycopg://insight_ro:insight_ro_local_dev@localhost:5432/billing_agent
+        run: uv run pytest tests/negative -v
+
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - run: uv python install 3.11
+      - name: Install
+        working-directory: backend
+        run: uv sync --group dev
+      - name: Lint
+        working-directory: backend
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: Types
+        working-directory: backend
+        run: uv run mypy src
+      - name: Unit tests
+        working-directory: backend
+        run: uv run pytest tests/unit -q
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci
+      - name: Contract drift
+        # Generated types must match a fresh generation from openapi.yaml. Hand-edited API types
+        # drift within days, and the drift surfaces as a runtime error in a demo.
+        working-directory: frontend
+        run: npm run check:api-drift
+      - working-directory: frontend
+        run: npm run lint
+      - working-directory: frontend
+        run: npm run build
+      - working-directory: frontend
+        run: npm run test
